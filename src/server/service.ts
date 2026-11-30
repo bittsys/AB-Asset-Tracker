@@ -205,6 +205,16 @@ function amountField(b: Record<string, unknown>, key: string, { allowZero = fals
   return v as Cents;
 }
 
+/** Optional odometer reading in whole miles. */
+function mileageField(b: Record<string, unknown>): number | null {
+  const v = b.mileage;
+  if (v === undefined || v === null) return null;
+  if (!Number.isInteger(v) || (v as number) < 0 || (v as number) > 2_000_000) {
+    throw new HttpError(400, 'mileage must be whole miles, from 0 to 2,000,000');
+  }
+  return v as number;
+}
+
 function textField(b: Record<string, unknown>, key: string, max: number): string {
   const v = b[key] ?? '';
   if (typeof v !== 'string') throw new HttpError(400, `${key} must be text`);
@@ -1209,6 +1219,11 @@ export class TrackerService {
     await this.linked.refresh(this.store.linkedAccountIds(), this.today());
   }
 
+  /** Before showing Actual's connection status: retry a failed connection, so an old error isn't shown. */
+  async checkSource(): Promise<void> {
+    await this.source.checkConnection();
+  }
+
   /** The budget's accounts, to pick one to link. */
   accounts(): Promise<BudgetAccount[]> {
     return this.source.getAccounts();
@@ -1377,6 +1392,8 @@ export class TrackerService {
       // Zero is a real value: a car that was totaled, an asset written off.
       value: amountField(b, 'value', { allowZero: true }),
       source: textField(b, 'source', 100) || 'Estimate',
+      mileage: mileageField(b),
+      tradeInValue: b.tradeInValue === undefined || b.tradeInValue === null ? null : amountField(b, 'tradeInValue', { allowZero: true }),
     });
     return this.store.getAsset(assetId)!;
   }

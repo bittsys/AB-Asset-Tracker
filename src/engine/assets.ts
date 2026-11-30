@@ -16,6 +16,10 @@ export interface AssetValue {
   date: ISODate;
   value: Cents;
   source: string;
+  /** Odometer reading the value was priced at, for vehicles. Null or missing when not recorded. */
+  mileage?: number | null;
+  /** What a dealer would pay on a trade-in, alongside `value` (the private-party value), for vehicles. Never used for equity. */
+  tradeInValue?: Cents | null;
 }
 
 export interface Asset {

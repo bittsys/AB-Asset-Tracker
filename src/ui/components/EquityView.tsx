@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useState } from 'react';
-import { ACCOUNT_VALUE_SOURCE, type AssetKind, type PeriodBasis, type PeriodBreakouts, type PeriodTotals, type ValueTrend } from '../../engine/index.js';
+import { ACCOUNT_VALUE_SOURCE, daysBetween, latestValue, type AssetKind, type PeriodBasis, type PeriodBreakouts, type PeriodTotals, type ValueTrend } from '../../engine/index.js';
 import type { AssetRecord, BudgetAccount, LoanClient, StateView } from '../api.js';
 import { centsToInput, date, parseDollars, percent } from '../format.js';
 import { ASSET_KIND_LABEL, LOAN_TYPE_INFO, VALUE_SOURCES } from '../loanTypes.js';
 import { Amt } from './Amt.js';
 import { TrendChart } from './TrendChart.js';
+import { ValueChart } from './ValueChart.js';
 
 interface Props {
   state: StateView;
@@ -40,6 +41,7 @@ export function EquityView({ state, client, onState }: Props) {
   const noun = ASSET_KIND_LABEL[kind].toLowerCase();
   const pmiActive = state.summary?.pmi.active ?? false;
   const projected = state.summary?.asset?.projectedValue ?? null;
+  const tradeIn = kind === 'vehicle' ? latestTradeIn(asset?.values ?? []) : null;
 
   return (
     <div>
@@ -83,6 +85,12 @@ export function EquityView({ state, client, onState }: Props) {
           <div className="mt-kpi-note">
             {e.equity < 0 ? `You owe more than the ${noun} is worth` : `${percent(e.equityPercent)} of the ${noun}'s value`}
           </div>
+          {tradeIn && (
+            <div className="mt-kpi-note">
+              If traded in: <span className={tradeIn.value - e.owed < 0 ? 'mt-neg' : undefined}><Amt cents={tradeIn.value - e.owed} whole /></span> (trade-in{' '}
+              <Amt cents={tradeIn.value} whole />, {date(tradeIn.date)})
+            </div>
+          )}
         </div>
         <div className="mt-card">
           <div className="mt-kpi-label">Loan-to-value</div>
@@ -106,6 +114,21 @@ export function EquityView({ state, client, onState }: Props) {
         <EquityParts state={state} kind={kind} />
         <AssetValues state={state} client={client} onState={onState} kind={kind} />
       </div>
+
+      {asset && (
+        <>
+          <div className="mt-gap" />
+          <div className="mt-card">
+            <h3>Value over time</h3>
+            <ValueChart
+              values={asset.values}
+              original={{ date: asset.acquiredDate, value: asset.originalValue }}
+              today={state.today}
+              tradeIn={kind === 'vehicle'}
+            />
+          </div>
+        </>
+      )}
 
       <div className="mt-gap" />
       <div className="mt-grid mt-two">
@@ -185,7 +208,7 @@ function EquityParts({ state, kind }: { state: StateView; kind: AssetKind }) {
     {
       label: 'Value change',
       note: e.isEstimate
-        ? `Since purchase, per ${e.homeValueSource === ACCOUNT_VALUE_SOURCE ? 'your Actual account' : e.homeValueSource.toLowerCase()}`
+        ? `Since purchase, per ${e.homeValueSource === ACCOUNT_VALUE_SOURCE ? 'your Actual account' : sourcePhrase(e.homeValueSource)}`
         : 'Add a newer value to include it',
       value: e.parts.marketChange,
       always: !e.isEstimate,
@@ -237,7 +260,9 @@ function EquityParts({ state, kind }: { state: StateView; kind: AssetKind }) {
 }
 
 function AssetValues({ state, client, onState, kind }: Props & { kind: AssetKind }) {
-  const [d, setD] = useState({ date: state.today, value: '', source: VALUE_SOURCES[kind][kind === 'home' ? 2 : 0]! });
+  const [d, setD] = useState({ date: state.today, value: '', source: VALUE_SOURCES[kind][kind === 'home' ? 2 : 0]!, other: '', mileage: '', tradeIn: '' });
+  const isKbb = kind === 'vehicle' && d.source === KBB_SOURCE;
+  const sourceText = d.source === OTHER ? d.other.trim() : d.source;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const asset = state.asset;
@@ -260,10 +285,17 @@ function AssetValues({ state, client, onState, kind }: Props & { kind: AssetKind
   const add = async (ev: React.FormEvent) => {
     ev.preventDefault();
     if (!asset) return setError(`Save the ${noun} below first`);
+    if (!sourceText) return setError('Say where the value comes from, like "Credit union appraisal"');
     const cents = parseDollars(d.value);
     if (cents === null || cents < 0) return setError('Enter the value, like 410,000 (0 for a total loss)');
-    if (await run(() => client.addAssetValue(asset.id, { date: d.date, value: cents, source: d.source.trim() || 'Estimate' }))) {
-      setD((p) => ({ ...p, value: '' }));
+    const miles = d.mileage.trim() === '' ? null : Number(d.mileage.replace(/[,\s]/g, ''));
+    if (miles !== null && (!Number.isInteger(miles) || miles < 0 || miles > 2_000_000)) return setError('Enter the mileage in whole miles, like 42,100');
+    const tradeIn = d.tradeIn.trim() === '' ? null : parseDollars(d.tradeIn);
+    if (tradeIn !== null && tradeIn < 0) return setError('Enter the trade-in value, like 26,800, or leave it empty');
+    if (d.tradeIn.trim() !== '' && tradeIn === null) return setError('Enter the trade-in value, like 26,800, or leave it empty');
+    const value = { date: d.date, value: cents, source: sourceText, ...(kind === 'vehicle' ? { mileage: miles, tradeInValue: isKbb ? tradeIn : null } : {}) };
+    if (await run(() => client.addAssetValue(asset.id, value))) {
+      setD((p) => ({ ...p, value: '', mileage: '', tradeIn: '' }));
     }
   };
 
@@ -278,7 +310,7 @@ function AssetValues({ state, client, onState, kind }: Props & { kind: AssetKind
             : 'Equity uses the original value until you add a newer one. The newest value is used.'}
         </p>
       ) : (
-        <table className="mt-data" style={{ marginBottom: 12 }}>
+        <table className="mt-data mt-values" style={{ marginBottom: 12 }}>
           <tbody>
             {values.map((v, i) => (
               <tr key={v.id}>
@@ -286,9 +318,17 @@ function AssetValues({ state, client, onState, kind }: Props & { kind: AssetKind
                   {date(v.date)}
                   {i === 0 && state.assetValue?.active !== 'account' && <span className="mt-pill paid" style={{ marginLeft: 6 }}>In use</span>}
                 </td>
-                <td className="l muted">{v.source}</td>
+                <td className="l muted">
+                  {v.source}
+                  {typeof v.mileage === 'number' && <div className="mt-kpi-note">{v.mileage.toLocaleString('en-US')} mi</div>}
+                </td>
                 <td>
                   <Amt cents={v.value} whole />
+                  {typeof v.tradeInValue === 'number' && (
+                    <div className="mt-kpi-note">
+                      trade-in <Amt cents={v.tradeInValue} whole />
+                    </div>
+                  )}
                 </td>
                 <td style={{ width: 1 }}>
                   <button type="button" className="mt-x" aria-label={`Remove the ${date(v.date)} value`} disabled={busy} onClick={() => run(() => client.deleteAssetValue(asset!.id, v.id))}>
@@ -300,27 +340,50 @@ function AssetValues({ state, client, onState, kind }: Props & { kind: AssetKind
           </tbody>
         </table>
       )}
+      {kind === 'vehicle' && <KbbLookup state={state} />}
       <form className="mt-inline-form" onSubmit={add}>
         <div className="mt-field">
           <label htmlFor="mt-hv-date">As of</label>
           <input id="mt-hv-date" type="date" className="mt-input" value={d.date} onChange={(ev) => setD({ ...d, date: ev.target.value })} />
         </div>
         <div className="mt-field">
-          <label htmlFor="mt-hv-value">Value</label>
+          <label htmlFor="mt-hv-source">Source</label>
+          <select id="mt-hv-source" className="mt-input" value={d.source} onChange={(ev) => setD({ ...d, source: ev.target.value })}>
+            {[...VALUE_SOURCES[kind], OTHER].map((src) => (
+              <option key={src} value={src}>
+                {src === OTHER ? 'Other…' : src}
+              </option>
+            ))}
+          </select>
+        </div>
+        {d.source === OTHER && (
+          <div className="mt-field">
+            <label htmlFor="mt-hv-other">Describe the source</label>
+            <input id="mt-hv-other" className="mt-input" maxLength={100} placeholder="Credit union appraisal" value={d.other} onChange={(ev) => setD({ ...d, other: ev.target.value })} />
+          </div>
+        )}
+        <div className="mt-field">
+          <label htmlFor="mt-hv-value">{isKbb ? 'Private party value' : 'Value'}</label>
           <div className="mt-prefix">
             <span>$</span>
             <input id="mt-hv-value" className="mt-input" inputMode="decimal" placeholder={kind === 'home' ? '410,000' : '24,000'} value={d.value} onChange={(ev) => setD({ ...d, value: ev.target.value })} />
           </div>
         </div>
-        <div className="mt-field">
-          <label htmlFor="mt-hv-source">Source</label>
-          <input id="mt-hv-source" className="mt-input" list="mt-hv-sources" value={d.source} onChange={(ev) => setD({ ...d, source: ev.target.value })} />
-          <datalist id="mt-hv-sources">
-            {VALUE_SOURCES[kind].map((s) => (
-              <option key={s} value={s} />
-            ))}
-          </datalist>
-        </div>
+        {isKbb && (
+          <div className="mt-field">
+            <label htmlFor="mt-hv-tradein">Trade-in value (optional)</label>
+            <div className="mt-prefix">
+              <span>$</span>
+              <input id="mt-hv-tradein" className="mt-input" inputMode="decimal" placeholder="21,500" value={d.tradeIn} onChange={(ev) => setD({ ...d, tradeIn: ev.target.value })} />
+            </div>
+          </div>
+        )}
+        {kind === 'vehicle' && (
+          <div className="mt-field">
+            <label htmlFor="mt-hv-mileage">Mileage (optional)</label>
+            <input id="mt-hv-mileage" className="mt-input" inputMode="numeric" placeholder="42,100" value={d.mileage} onChange={(ev) => setD({ ...d, mileage: ev.target.value })} />
+          </div>
+        )}
         <button type="submit" className="mt-btn" disabled={busy}>
           Add value
         </button>
@@ -337,6 +400,77 @@ function AssetValues({ state, client, onState, kind }: Props & { kind: AssetKind
       )}
     </div>
   );
+}
+
+/** A source mid-sentence: "online estimate", but names like "Kelley Blue Book" keep their capitals. */
+function sourcePhrase(source: string): string {
+  return /[A-Z]/.test(source.slice(1)) ? source : source.toLowerCase();
+}
+
+/** The newest trade-in value entered, if any. */
+function latestTradeIn(values: readonly { date: string; tradeInValue?: number | null }[]): { value: number; date: string } | null {
+  let best: { value: number; date: string } | null = null;
+  for (const v of values) if (typeof v.tradeInValue === 'number' && (!best || v.date >= best.date)) best = { value: v.tradeInValue, date: v.date };
+  return best;
+}
+
+const KBB_SOURCE = 'Kelley Blue Book';
+/** The source list's last choice: type your own. */
+const OTHER = '__other__';
+
+export const KBB_URL = 'https://www.kbb.com/whats-my-car-worth/';
+
+/**
+ * A shortcut to Kelley Blue Book. KBB has no public API, so the tracker
+ * doesn't fetch anything: the link opens KBB in a new tab, and the value
+ * found there is added with the form below.
+ */
+function KbbLookup({ state }: { state: StateView }) {
+  const vin = state.details.fields.vin?.trim() || null;
+  const [copied, setCopied] = useState(false);
+  const lastMiles = [...(state.asset?.values ?? [])].reverse().find((v) => typeof v.mileage === 'number');
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(vin!);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+    } catch {
+      /* clipboard blocked: the VIN is on screen to copy by hand */
+    }
+  };
+  return (
+    <div className="mt-kbb">
+      <div className="mt-row" style={{ gap: 10, flexWrap: 'wrap' }}>
+        <a className="mt-btn" href={KBB_URL} target="_blank" rel="noopener noreferrer">
+          Check value on KBB ↗
+        </a>
+        {vin && (
+          <span className="mt-kpi-note" style={{ marginTop: 0 }}>
+            VIN <span className="mt-secret mt-mono">{vin}</span>{' '}
+            <button type="button" className="mt-btn link" onClick={() => void copy()}>
+              {copied ? 'Copied' : 'Copy'}
+            </button>
+          </span>
+        )}
+      </div>
+      <p className="mt-kpi-note">
+        Opens Kelley Blue Book in a new tab. Enter the {vin ? 'VIN' : 'year, make and model (or the VIN)'} and today's mileage
+        {lastMiles ? <> (last recorded: {lastMiles.mileage!.toLocaleString('en-US')} mi on {date(lastMiles.date)})</> : null}, pick the
+        condition, and add the <b>Private Party</b> and <b>Trade-in</b> values below (source: Kelley Blue Book) with the mileage. Equity uses the private-party value. The
+        tracker doesn't contact KBB itself.
+      </p>
+    </div>
+  );
+}
+
+/** How long since the vehicle's value was last updated, when it's been a while. Null for other assets, linked accounts, or a recent value. */
+export function staleVehicleValue(state: StateView, days = 90): { since: string; months: number } | null {
+  const asset = state.asset;
+  if (!asset || asset.kind !== 'vehicle' || state.assetValue?.active === 'account') return null;
+  const since = latestValue(asset.values)?.date ?? asset.acquiredDate;
+  if (!since) return null;
+  const age = daysBetween(since, state.today);
+  return age >= days ? { since, months: Math.floor(age / 30.44) } : null;
 }
 
 /**

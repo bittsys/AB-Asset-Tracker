@@ -12,7 +12,7 @@ import { BankTableView } from './BankTableView.js';
 import { BalanceChart } from './BalanceChart.js';
 import { DetailsView } from './DetailsView.js';
 import { EffectiveRateNote } from './EffectiveRateNote.js';
-import { EquityView } from './EquityView.js';
+import { EquityView, staleVehicleValue } from './EquityView.js';
 import { EscrowView } from './EscrowView.js';
 import { LoanPicker, type PickerScreen } from './LoanPicker.js';
 import { LoanSettings } from './LoanSettings.js';
@@ -21,6 +21,7 @@ import { PayoffCard } from './PayoffCard.js';
 import { PmiCountdown } from './PmiCountdown.js';
 import { ReconcileView } from './ReconcileView.js';
 import { ScheduleView } from './ScheduleView.js';
+import { Footer, SettingsView, type SettingsSection } from './SettingsView.js';
 import { SetupForm } from './SetupForm.js';
 import { SummaryCards } from './SummaryCards.js';
 import { WhatIfView } from './WhatIfView.js';
@@ -66,6 +67,7 @@ export function TrackerApp({ client, initialLoan, bindSelect, onChange, onSelect
   const [loans, setLoans] = useState<LoanListItem[] | null>(null);
   const [selected, setSelected] = useState<number | null>(initialLoan ?? remembered());
   const [screen, setScreen] = useState<PickerScreen>('loan');
+  const [section, setSection] = useState<SettingsSection>('about');
   const [error, setError] = useState<ApiError | null>(null);
 
   const refreshLoans = useCallback(async () => {
@@ -113,6 +115,30 @@ export function TrackerApp({ client, initialLoan, bindSelect, onChange, onSelect
     }
   };
 
+  const openSettings = (next: SettingsSection) => {
+    setSection(next);
+    setScreen('settings');
+  };
+  const footer = <Footer onOpen={openSettings} />;
+
+  if (screen === 'settings') {
+    return (
+      <div className="mt-page">
+        <Header title="Settings" subtitle="Version, privacy and terms for the tracker">
+          {loans && loans.length > 0 ? (
+            <LoanPicker loans={loans} selected={current?.loan.id ?? null} onSelect={select} onScreen={setScreen} screen="settings" />
+          ) : (
+            <button type="button" className="mt-btn" onClick={() => setScreen('loan')}>
+              Back
+            </button>
+          )}
+        </Header>
+        <SettingsView section={section} onSection={setSection} />
+        {footer}
+      </div>
+    );
+  }
+
   if (error && !loans) {
     return (
       <div className="mt-page">
@@ -125,6 +151,7 @@ export function TrackerApp({ client, initialLoan, bindSelect, onChange, onSelect
             </button>
           </div>
         </div>
+        {footer}
       </div>
     );
   }
@@ -133,6 +160,7 @@ export function TrackerApp({ client, initialLoan, bindSelect, onChange, onSelect
       <div className="mt-page">
         <Header title="Loans" />
         <div className="mt-empty">Loading…</div>
+        {footer}
       </div>
     );
   }
@@ -161,6 +189,7 @@ export function TrackerApp({ client, initialLoan, bindSelect, onChange, onSelect
             onChange?.();
           }}
         />
+        {footer}
       </div>
     );
   }
@@ -180,6 +209,7 @@ export function TrackerApp({ client, initialLoan, bindSelect, onChange, onSelect
             </button>
           </p>
         )}
+        {footer}
       </div>
     );
   }
@@ -189,6 +219,7 @@ export function TrackerApp({ client, initialLoan, bindSelect, onChange, onSelect
       key={current.loan.id}
       client={client.loan(current.loan.id)}
       picker={picker('loan')}
+      footer={footer}
       onChange={changed}
       onRename={async (nickname) => {
         await client.updateLoan(current.loan.id, { nickname });
@@ -210,6 +241,7 @@ export function TrackerApp({ client, initialLoan, bindSelect, onChange, onSelect
 interface ScreensProps {
   client: LoanClient;
   picker: React.ReactNode;
+  footer: React.ReactNode;
   onChange(): void;
   onRename(nickname: string): Promise<void>;
   onArchive(archived: boolean): Promise<void>;
@@ -217,7 +249,7 @@ interface ScreensProps {
 }
 
 /** The screens for one loan. Which ones appear depends on its type and modules. */
-function LoanScreens({ client, picker, onChange, onRename, onArchive, onDelete }: ScreensProps) {
+function LoanScreens({ client, picker, footer, onChange, onRename, onArchive, onDelete }: ScreensProps) {
   const [state, setStateRaw] = useState<StateView | null>(null);
   const [error, setError] = useState<ApiError | null>(null);
   const [tab, setTab] = useState<Tab>('overview');
@@ -254,6 +286,7 @@ function LoanScreens({ client, picker, onChange, onRename, onArchive, onDelete }
       <div className="mt-page">
         <Header title="Loans">{picker}</Header>
         {error ? <div className="mt-note bad">{error.message}</div> : <div className="mt-empty">Loading…</div>}
+        {footer}
       </div>
     );
   }
@@ -293,6 +326,7 @@ function LoanScreens({ client, picker, onChange, onRename, onArchive, onDelete }
   };
 
   const current = s && s.currentPayment ? s.rows[s.currentPayment - 1] : undefined;
+  const staleValue = staleVehicleValue(state);
 
   return (
     <div className="mt-page">
@@ -360,6 +394,16 @@ function LoanScreens({ client, picker, onChange, onRename, onArchive, onDelete }
             </div>
           )}
           {state.balanceCheck && <BalanceCheckNote check={state.balanceCheck} />}
+          {staleValue && (
+            <div className="mt-note" style={{ marginBottom: 14 }}>
+              The vehicle's value was last updated {date(staleValue.since)}
+              {staleValue.months > 0 && <> ({staleValue.months === 1 ? 'a month' : `${staleValue.months} months`} ago)</>}. Cars lose value
+              quickly, so equity may be off.{' '}
+              <button type="button" className="mt-btn link" onClick={() => setTab('equity')}>
+                Update the value
+              </button>
+            </div>
+          )}
           <SummaryCards summary={state.summary} />
           <div className="mt-gap" />
           <div className="mt-grid mt-two">
@@ -449,6 +493,7 @@ function LoanScreens({ client, picker, onChange, onRename, onArchive, onDelete }
       {shown === 'equity' && state.analysis && <EquityView state={state} client={client} onState={setState} />}
       {shown === 'escrow' && state.analysis && <EscrowView state={state} client={client} onState={setState} />}
       {shown === 'details' && <DetailsView state={state} client={client} onState={setState} />}
+      {footer}
     </div>
   );
 }
